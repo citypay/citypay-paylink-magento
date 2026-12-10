@@ -12,13 +12,24 @@ namespace CityPay\Paylink\Api;
  */
 interface PaylinkTokenInformationManagementInterface2 {
     /**
-     * Get PayLinkToken for specified orderId.
+     * Get a hosted Paylink token for the customer's checkout order.
      *
      * @param \Magento\Quote\Api\Data\PaymentInterface $paymentMethod
-     * @throws \Magento\Framework\Exception\CouldNotSaveException
+     * @throws \Magento\Framework\Exception\AuthorizationException
      * @return string $json.
      */
     public function getPaylinkToken(
+        \Magento\Quote\Api\Data\PaymentInterface $paymentMethod
+    );
+
+    /**
+     * Get a hosted Paylink token for the guest's checkout order.
+     *
+     * @param \Magento\Quote\Api\Data\PaymentInterface $paymentMethod
+     * @return string
+     * @throws \Magento\Framework\Exception\AuthorizationException
+     */
+    public function getGuestPaylinkToken(
         \Magento\Quote\Api\Data\PaymentInterface $paymentMethod
     );
 

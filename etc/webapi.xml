@@ -9,7 +9,7 @@
 
     <!-- Guest request a token to pay for an order (get order from checkOut session-->
     <route url="/V1/guest-carts/pltoken-information" method="POST">
-        <service class="CityPay\Paylink\Api\PaylinkTokenInformationManagementInterface2" method="getPaylinkToken"/>
+        <service class="CityPay\Paylink\Api\PaylinkTokenInformationManagementInterface2" method="getGuestPaylinkToken"/>
         <resources>
             <resource ref="anonymous" />
         </resources>
