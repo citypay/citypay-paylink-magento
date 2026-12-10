@@ -6,11 +6,16 @@
 
 namespace CityPay\Paylink\Model;
 
-use Magento\Framework\Exception\CouldNotSaveException;
+use CityPay\Paylink\Model\Adminhtml\Source\PaymentMode;
+use Magento\Authorization\Model\UserContextInterface;
+use Magento\Framework\Exception\AuthorizationException;
+use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Framework\Webapi\Rest\Request as RestRequest;
 use Magento\Payment\Gateway\Http\TransferInterface;
+use Magento\Quote\Api\Data\PaymentInterface;
+use Magento\Sales\Api\Data\OrderInterface;
 use Magento\Sales\Model\Order;
-use mysql_xdevapi\Exception;
+use Magento\Store\Model\ScopeInterface;
 
 /**
  * Payment information management
@@ -90,6 +95,8 @@ class PaylinkTokenInformationManagement implements \CityPay\Paylink\Api\PaylinkT
 
     private $version;
 
+    private $userContext;
+
     /**
      * @param \Magento\Checkout\Model\Session $checkoutSession
      * @param \Magento\Quote\Api\BillingAddressManagementInterface $billingAddressManagement
@@ -103,6 +110,8 @@ class PaylinkTokenInformationManagement implements \CityPay\Paylink\Api\PaylinkT
      * @param \Magento\Framework\Stdlib\CookieManagerInterface $cookieManager ,
      * @param \Magento\Store\Model\StoreManagerInterface $storeManager ,
      * @param \Magento\Framework\UrlInterface $urlBuilder
+     * @param \Magento\Framework\App\ProductMetadataInterface $productMetadata
+     * @param UserContextInterface $userContext
      * @codeCoverageIgnore
      */
     public function __construct(
@@ -117,9 +126,11 @@ class PaylinkTokenInformationManagement implements \CityPay\Paylink\Api\PaylinkT
         \Magento\Framework\Stdlib\CookieManagerInterface $cookieManager,
         \Magento\Store\Model\StoreManagerInterface $storeManager,
         \Magento\Framework\UrlInterface $urlBuilder,
-        \Magento\Framework\App\ProductMetadataInterface $productMetadata
+        \Magento\Framework\App\ProductMetadataInterface $productMetadata,
+        UserContextInterface $userContext
     )
     {
+        $this->userContext = $userContext;
         $this->checkoutSession = $checkoutSession;
         $this->billingAddressManagement = $billingAddressManagement;
         $this->orderRepository = $orderRepository;
@@ -146,29 +157,74 @@ class PaylinkTokenInformationManagement implements \CityPay\Paylink\Api\PaylinkT
     /**
      * @inheritdoc
      */
-    public function getPaylinkToken(
-        \Magento\Quote\Api\Data\PaymentInterface $paymentMethod
-    )
+    public function getPaylinkToken(PaymentInterface $paymentMethod)
     {
-        $this->logger->debug('CityPay:Paylink:getPaylinkToken Start');
-        try {
-            $payment = $paymentMethod;
-            $request = $this->buildPaylinkRequest($payment);
-            $transfer = $this->createHttpRequest($request);
-            $response = $this->processHttp($transfer);
-            return $response;
-        } catch (Exception $ex) {
-            $this->logger->error('CityPay:Paylink:getPaylinkToken:' . $ex->getMessage());
-        } finally {
-            $this->logger->debug('CityPay:Paylink:getPaylinkToken End');
+        $customerId = (int) $this->userContext->getUserId();
+        if ($this->userContext->getUserType() !== UserContextInterface::USER_TYPE_CUSTOMER || $customerId <= 0) {
+            throw $this->checkoutUnavailable();
         }
+
+        return $this->createCheckoutToken($paymentMethod, $customerId);
     }
 
+    public function getGuestPaylinkToken(PaymentInterface $paymentMethod)
+    {
+        return $this->createCheckoutToken($paymentMethod, null);
+    }
+
+    private function createCheckoutToken(PaymentInterface $paymentMethod, ?int $customerId)
+    {
+        $storeId = $this->_storeManager->getStore()->getId();
+        if (!$this->scopeConfig->isSetFlag('payment/citypay_gateway/active', ScopeInterface::SCOPE_STORE, $storeId)
+            || $this->scopeConfig->getValue('payment/citypay_gateway/payment_mode', ScopeInterface::SCOPE_STORE, $storeId)
+                !== PaymentMode::PAYLINK
+        ) {
+            throw $this->checkoutUnavailable();
+        }
+
+        $sessionOrderId = (int) $this->checkoutSession->getLastOrderId();
+        $additionalData = $paymentMethod->getAdditionalData() ?? [];
+        if ($sessionOrderId <= 0 || !is_array($additionalData)) {
+            throw $this->checkoutUnavailable();
+        }
+
+        // The storefront order ID must agree with the order Magento recorded at placement.
+        if (array_key_exists('orderId', $additionalData)
+            && !in_array($additionalData['orderId'], [$sessionOrderId, (string) $sessionOrderId], true)
+        ) {
+            throw $this->checkoutUnavailable();
+        }
+
+        try {
+            $order = $this->orderRepository->get($sessionOrderId);
+        } catch (NoSuchEntityException $exception) {
+            throw $this->checkoutUnavailable();
+        }
+
+        $ownsOrder = $customerId === null
+            ? $order->getCustomerIsGuest() && !$order->getCustomerId()
+            : !$order->getCustomerIsGuest() && (int) $order->getCustomerId() === $customerId;
+
+        if (!$ownsOrder || (int) $order->getStoreId() !== (int) $storeId
+            || $order->getState() !== Order::STATE_PENDING_PAYMENT
+            || !$order->getPayment() || $order->getPayment()->getMethod() !== 'citypay_gateway'
+        ) {
+            throw $this->checkoutUnavailable();
+        }
+
+        $transfer = $this->createHttpRequest($this->buildPaylinkRequest($order));
+        return $this->processHttp($transfer);
+    }
+
+    private function checkoutUnavailable(): AuthorizationException
+    {
+        return new AuthorizationException(__('CityPay checkout is unavailable for this order.'));
+    }
 
     /**
      * @param $postback_data
      * @return bool
-     * @throws Exception
+     * @throws \UnexpectedValueException
      */
     public function validatePostbackDigest($postback_data)
     {
@@ -187,7 +243,7 @@ class PaylinkTokenInformationManagement implements \CityPay\Paylink\Api\PaylinkT
 
         if (strcmp($postback_data->sha256, $check) != 0) {
             $this->logger->info('Digest mismatch');
-            throw new Exception('Digest mismatch');
+            throw new \UnexpectedValueException('Digest mismatch');
         }
         return true;
 
@@ -426,17 +482,14 @@ class PaylinkTokenInformationManagement implements \CityPay\Paylink\Api\PaylinkT
             return 'authorise';
         }
 
-        // A decline may cancel only an order that is genuinely awaiting payment. It must never reverse a successful/terminal order.
+        // A previous token request may have left a pending status on a processing or terminal order.
+        // Only the order state can establish eligibility for cancellation.
         if ($registeredTransaction !== '') {
             return 'ignore_decline';
         }
 
         if (in_array(
             $orderState,
-            [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT],
-            true
-        ) || in_array(
-            $orderStatus,
             [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT],
             true
         )) {
@@ -451,16 +504,8 @@ class PaylinkTokenInformationManagement implements \CityPay\Paylink\Api\PaylinkT
         $item = trim($item);
     }
 
-    public function buildPaylinkRequest($payment)
+    private function buildPaylinkRequest(OrderInterface $order)
     {
-        // obtain the order id
-        $ad = $payment->getAdditionalData();
-        $orderId = $ad['orderId'];
-
-        // obtain the order
-        $order = $this->orderRepository->get($orderId);
-        $order->setCanSendNewEmailFlag(false); // Prevent Magento from emailing yet
-
         $billingAddress = $order->getBillingAddress();
 
         $postbackHost = $this->scopeConfig->getValue('payment/citypay_gateway/postbackhost');
@@ -512,8 +557,8 @@ class PaylinkTokenInformationManagement implements \CityPay\Paylink\Api\PaylinkT
 
         $requestData = [
             'test' => $testmode,
-            'identifier' => $order->getData('increment_id'),
-            'amount' => (int)number_format((float)$order->getData('grand_total'), 2, '', ''),
+            'identifier' => $order->getIncrementId(),
+            'amount' => (int)number_format((float)$order->getGrandTotal(), 2, '', ''),
             'merchantId' => (int)$merchantid,
             'licenceKey' => $licencekey,
             'clientVersion' => $this->version . ' Magento-' . $this->productMetadata->getEdition() . ':' . $this->productMetadata->getVersion()
@@ -523,9 +568,6 @@ class PaylinkTokenInformationManagement implements \CityPay\Paylink\Api\PaylinkT
         }
         $requestData['config'] = $configData;
         $requestData['cardholder'] = $cardholder;
-        $order->setStatus(Order::STATE_PENDING_PAYMENT);
-
-        $order->save();
 
         return $requestData;
 

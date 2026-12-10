@@ -88,6 +88,22 @@ class PaylinkPostbackActionTest extends TestCase
                 '74875',
                 'ignore_decline',
             ],
+            'stale pending status cannot cancel a processing order' => [
+                false,
+                Order::STATE_PROCESSING,
+                Order::STATE_PENDING_PAYMENT,
+                '',
+                '74875',
+                'ignore_decline',
+            ],
+            'stale pending status cannot cancel a completed order' => [
+                false,
+                Order::STATE_COMPLETE,
+                Order::STATE_PENDING_PAYMENT,
+                '',
+                '74875',
+                'ignore_decline',
+            ],
             'decline cannot cancel registered payment' => [
                 false,
                 Order::STATE_PENDING_PAYMENT,
